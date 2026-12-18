@@ -307,10 +307,10 @@ async def test_track__disable_root_span__async_function__no_root_span_created__h
 
 
 @pytest.mark.asyncio
-async def test_track__disable_root_span__async_generator__no_root_span_created(
+async def test_track__disable_root_span__async_function_consuming_async_generator__no_root_span_created(
     fake_backend, capture_log_check_errors
 ):
-    """Test that the root span is not created when create_duplicate_root_span=False in an async generator."""
+    """Test that the async function root span is not created when create_duplicate_root_span=False."""
 
     @tracker.track
     async def some_async_work():
@@ -420,4 +420,421 @@ def test_track__disable_root_span__no_root_span_created__show_warning_for_type(
 
     # check that the warning is logged
     message = "The root span 'f_outer' of type '%s' will not be created because its creation was explicitly disabled along with the root trace."
+    assert message % span_type in capture_log_check_errors.text
+
+
+def test_track__disable_root_span__sync_generator__no_root_span_created(
+    fake_backend, capture_log_check_errors
+):
+    @tracker.track(create_duplicate_root_span=False)
+    def gen(x):
+        yield "v1"
+        yield " v2"
+
+    assert list(gen("input")) == ["v1", " v2"]
+    tracker.flush_tracker()
+
+    EXPECTED_TRACE_TREE = TraceModel(
+        id=ANY_BUT_NONE,
+        name="gen",
+        input={"x": "input"},
+        output={"output": "v1 v2"},
+        start_time=ANY_BUT_NONE,
+        end_time=ANY_BUT_NONE,
+        last_updated_at=ANY_BUT_NONE,
+        spans=[],
+        source="sdk",
+    )
+
+    assert len(fake_backend.trace_trees) == 1
+    assert_equal(EXPECTED_TRACE_TREE, fake_backend.trace_trees[0])
+
+
+@pytest.mark.asyncio
+async def test_track__disable_root_span__async_generator__no_root_span_created(
+    fake_backend, capture_log_check_errors
+):
+    @tracker.track(create_duplicate_root_span=False)
+    async def gen(x):
+        await asyncio.sleep(0)
+        yield "v1"
+        yield " v2"
+
+    values = []
+    async for value in gen("input"):
+        values.append(value)
+
+    assert values == ["v1", " v2"]
+    tracker.flush_tracker()
+
+    EXPECTED_TRACE_TREE = TraceModel(
+        id=ANY_BUT_NONE,
+        name="gen",
+        input={"x": "input"},
+        output={"output": "v1 v2"},
+        start_time=ANY_BUT_NONE,
+        end_time=ANY_BUT_NONE,
+        last_updated_at=ANY_BUT_NONE,
+        spans=[],
+        source="sdk",
+    )
+
+    assert len(fake_backend.trace_trees) == 1
+    assert_equal(EXPECTED_TRACE_TREE, fake_backend.trace_trees[0])
+
+
+def test_track__disable_root_span__generator_with_nested_tracked_function__child_has_no_parent_span(
+    fake_backend, capture_log_check_errors
+):
+    @tracker.track
+    def child(x):
+        return "child-output"
+
+    @tracker.track(create_duplicate_root_span=False)
+    def gen(x):
+        child("nested-input")
+        yield "v1"
+
+    assert list(gen("input")) == ["v1"]
+    tracker.flush_tracker()
+
+    EXPECTED_TRACE_TREE = TraceModel(
+        id=ANY_BUT_NONE,
+        name="gen",
+        input={"x": "input"},
+        output={"output": "v1"},
+        start_time=ANY_BUT_NONE,
+        end_time=ANY_BUT_NONE,
+        last_updated_at=ANY_BUT_NONE,
+        spans=[
+            SpanModel(
+                id=ANY_BUT_NONE,
+                name="child",
+                input={"x": "nested-input"},
+                output={"output": "child-output"},
+                start_time=ANY_BUT_NONE,
+                end_time=ANY_BUT_NONE,
+                spans=[],
+                source="sdk",
+            )
+        ],
+        source="sdk",
+    )
+
+    assert len(fake_backend.trace_trees) == 1
+    trace_tree = fake_backend.trace_trees[0]
+    assert_equal(EXPECTED_TRACE_TREE, trace_tree)
+    assert fake_backend.parent_span_ids_for_trace(trace_tree.id) == {
+        trace_tree.spans[0].id: None
+    }
+
+
+def test_track__disable_root_span__generator_raises__trace_ended_once_with_error(
+    fake_backend,
+):
+    @tracker.track(create_duplicate_root_span=False)
+    def gen(x):
+        yield "first"
+        raise ValueError("boom")
+
+    generator = gen("input")
+    assert next(generator) == "first"
+    with pytest.raises(ValueError, match="boom"):
+        next(generator)
+
+    try:
+        tracker.flush_tracker()
+
+        assert len(fake_backend.trace_trees) == 1
+        trace_tree = fake_backend.trace_trees[0]
+        assert trace_tree.name == "gen"
+        assert trace_tree.output is None
+        assert trace_tree.error_info is not None
+        assert trace_tree.error_info["exception_type"] == "ValueError"
+        assert trace_tree.error_info["message"] == "boom"
+        assert trace_tree.spans == []
+    finally:
+        generator.close()
+
+    tracker.flush_tracker()
+    assert len(fake_backend.trace_trees) == 1
+
+
+@pytest.mark.asyncio
+async def test_track__disable_root_span__async_generator_raises__trace_ended_once_with_error(
+    fake_backend,
+):
+    @tracker.track(create_duplicate_root_span=False)
+    async def gen(x):
+        yield "first"
+        raise ValueError("boom")
+
+    generator = gen("input")
+    assert await generator.__anext__() == "first"
+    with pytest.raises(ValueError, match="boom"):
+        await generator.__anext__()
+
+    try:
+        tracker.flush_tracker()
+
+        assert len(fake_backend.trace_trees) == 1
+        trace_tree = fake_backend.trace_trees[0]
+        assert trace_tree.name == "gen"
+        assert trace_tree.output is None
+        assert trace_tree.error_info is not None
+        assert trace_tree.error_info["exception_type"] == "ValueError"
+        assert trace_tree.error_info["message"] == "boom"
+        assert trace_tree.spans == []
+    finally:
+        await generator.aclose()
+
+    tracker.flush_tracker()
+    assert len(fake_backend.trace_trees) == 1
+
+
+def test_track__disable_root_span__generator_closed_before_exhaustion__trace_ended_once(
+    fake_backend,
+):
+    cleanup_saw_trace = []
+
+    @tracker.track(create_duplicate_root_span=False)
+    def gen(x):
+        try:
+            yield "first"
+            yield "second"
+        finally:
+            cleanup_saw_trace.append(opik_context.get_current_trace_data().name)
+
+    generator = gen("input")
+    assert next(generator) == "first"
+    generator.close()
+    generator.close()
+
+    assert cleanup_saw_trace == ["gen"]
+    tracker.flush_tracker()
+
+    EXPECTED_TRACE_TREE = TraceModel(
+        id=ANY_BUT_NONE,
+        name="gen",
+        input={"x": "input"},
+        output={"output": "first"},
+        start_time=ANY_BUT_NONE,
+        end_time=ANY_BUT_NONE,
+        last_updated_at=ANY_BUT_NONE,
+        spans=[],
+        source="sdk",
+    )
+
+    assert len(fake_backend.trace_trees) == 1
+    assert_equal(EXPECTED_TRACE_TREE, fake_backend.trace_trees[0])
+
+
+@pytest.mark.asyncio
+async def test_track__disable_root_span__async_generator_closed_before_exhaustion__trace_ended_once(
+    fake_backend,
+):
+    cleanup_saw_trace = []
+
+    @tracker.track(create_duplicate_root_span=False)
+    async def gen(x):
+        try:
+            yield "first"
+            yield "second"
+        finally:
+            cleanup_saw_trace.append(opik_context.get_current_trace_data().name)
+
+    generator = gen("input")
+    assert await generator.__anext__() == "first"
+    await generator.aclose()
+    await generator.aclose()
+
+    assert cleanup_saw_trace == ["gen"]
+    tracker.flush_tracker()
+
+    EXPECTED_TRACE_TREE = TraceModel(
+        id=ANY_BUT_NONE,
+        name="gen",
+        input={"x": "input"},
+        output={"output": "first"},
+        start_time=ANY_BUT_NONE,
+        end_time=ANY_BUT_NONE,
+        last_updated_at=ANY_BUT_NONE,
+        spans=[],
+        source="sdk",
+    )
+
+    assert len(fake_backend.trace_trees) == 1
+    assert_equal(EXPECTED_TRACE_TREE, fake_backend.trace_trees[0])
+
+
+def test_track__generator_source_parameter__propagated_to_trace_root_span_and_nested_child(
+    fake_backend,
+):
+    @tracker.track
+    def child(x):
+        return "child-output"
+
+    @tracker.track(source="experiment")
+    def gen(x):
+        child("nested-input")
+        yield "v1"
+
+    assert list(gen("input")) == ["v1"]
+    tracker.flush_tracker()
+
+    EXPECTED_TRACE_TREE = TraceModel(
+        id=ANY_BUT_NONE,
+        name="gen",
+        input={"x": "input"},
+        output={"output": "v1"},
+        start_time=ANY_BUT_NONE,
+        end_time=ANY_BUT_NONE,
+        last_updated_at=ANY_BUT_NONE,
+        spans=[
+            SpanModel(
+                id=ANY_BUT_NONE,
+                name="gen",
+                input={"x": "input"},
+                output={"output": "v1"},
+                start_time=ANY_BUT_NONE,
+                end_time=ANY_BUT_NONE,
+                spans=[
+                    SpanModel(
+                        id=ANY_BUT_NONE,
+                        name="child",
+                        input={"x": "nested-input"},
+                        output={"output": "child-output"},
+                        start_time=ANY_BUT_NONE,
+                        end_time=ANY_BUT_NONE,
+                        spans=[],
+                        source="experiment",
+                    )
+                ],
+                source="experiment",
+            )
+        ],
+        source="experiment",
+    )
+
+    assert len(fake_backend.trace_trees) == 1
+    assert_equal(EXPECTED_TRACE_TREE, fake_backend.trace_trees[0])
+
+
+@pytest.mark.asyncio
+async def test_track__async_generator_source_parameter__propagated_to_trace_root_span_and_nested_child(
+    fake_backend,
+):
+    @tracker.track
+    async def child(x):
+        await asyncio.sleep(0)
+        return "child-output"
+
+    @tracker.track(source="experiment")
+    async def gen(x):
+        await child("nested-input")
+        yield "v1"
+
+    values = []
+    async for value in gen("input"):
+        values.append(value)
+
+    assert values == ["v1"]
+    tracker.flush_tracker()
+
+    EXPECTED_TRACE_TREE = TraceModel(
+        id=ANY_BUT_NONE,
+        name="gen",
+        input={"x": "input"},
+        output={"output": "v1"},
+        start_time=ANY_BUT_NONE,
+        end_time=ANY_BUT_NONE,
+        last_updated_at=ANY_BUT_NONE,
+        spans=[
+            SpanModel(
+                id=ANY_BUT_NONE,
+                name="gen",
+                input={"x": "input"},
+                output={"output": "v1"},
+                start_time=ANY_BUT_NONE,
+                end_time=ANY_BUT_NONE,
+                spans=[
+                    SpanModel(
+                        id=ANY_BUT_NONE,
+                        name="child",
+                        input={"x": "nested-input"},
+                        output={"output": "child-output"},
+                        start_time=ANY_BUT_NONE,
+                        end_time=ANY_BUT_NONE,
+                        spans=[],
+                        source="experiment",
+                    )
+                ],
+                source="experiment",
+            )
+        ],
+        source="experiment",
+    )
+
+    assert len(fake_backend.trace_trees) == 1
+    assert_equal(EXPECTED_TRACE_TREE, fake_backend.trace_trees[0])
+
+
+def test_track__disable_root_span__generator_capture_output_disabled__trace_has_no_output(
+    fake_backend, capture_log_check_errors
+):
+    @tracker.track(
+        create_duplicate_root_span=False,
+        capture_output=False,
+        generations_aggregator=lambda values: ",".join(values),
+    )
+    def gen(x):
+        yield "v1"
+        yield "v2"
+
+    assert list(gen("input")) == ["v1", "v2"]
+    tracker.flush_tracker()
+
+    EXPECTED_TRACE_TREE = TraceModel(
+        id=ANY_BUT_NONE,
+        name="gen",
+        input={"x": "input"},
+        output=None,
+        start_time=ANY_BUT_NONE,
+        end_time=ANY_BUT_NONE,
+        last_updated_at=ANY_BUT_NONE,
+        spans=[],
+        source="sdk",
+    )
+
+    assert len(fake_backend.trace_trees) == 1
+    assert_equal(EXPECTED_TRACE_TREE, fake_backend.trace_trees[0])
+
+
+@pytest.mark.parametrize("span_type", ["llm", "tool"])
+def test_track__disable_root_span__generator__show_warning_for_type(
+    span_type, fake_backend, capture_log_check_errors
+):
+    @tracker.track(create_duplicate_root_span=False, type=span_type)
+    def gen(x):
+        yield "v1"
+
+    assert list(gen("input")) == ["v1"]
+    tracker.flush_tracker()
+
+    EXPECTED_TRACE_TREE = TraceModel(
+        id=ANY_BUT_NONE,
+        name="gen",
+        input={"x": "input"},
+        output={"output": "v1"},
+        start_time=ANY_BUT_NONE,
+        end_time=ANY_BUT_NONE,
+        last_updated_at=ANY_BUT_NONE,
+        spans=[],
+        source="sdk",
+    )
+
+    assert len(fake_backend.trace_trees) == 1
+    assert_equal(EXPECTED_TRACE_TREE, fake_backend.trace_trees[0])
+
+    message = "The root span 'gen' of type '%s' will not be created because its creation was explicitly disabled along with the root trace."
     assert message % span_type in capture_log_check_errors.text

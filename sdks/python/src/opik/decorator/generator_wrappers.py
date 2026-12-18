@@ -1,5 +1,6 @@
 import asyncio
 import atexit
+import contextlib
 import logging
 import threading
 import weakref
@@ -50,6 +51,7 @@ class FinishGeneratorCallback(Protocol):
         generators_span_to_end: Optional[span.SpanData] = None,
         generators_trace_to_end: Optional[trace.TraceData] = None,
         flush: bool = False,
+        should_process_span_data: bool = True,
     ) -> None: ...
 
 
@@ -69,6 +71,8 @@ class BaseTrackedGenerator(Generic[YieldType]):
 
         self._created_span_data: Optional[span.SpanData] = None
         self._created_trace_data: Optional[trace.TraceData] = None
+        self._should_process_span_data = True
+        self._is_created = False
 
         self._accumulated_values: List[YieldType] = []
 
@@ -80,7 +84,7 @@ class BaseTrackedGenerator(Generic[YieldType]):
         self._span_finished = False
 
     def _ensure_span_and_trace_created(self) -> None:
-        if self._created_span_data is not None:
+        if self._is_created:
             return
 
         trace_args = self._opik_args_data.trace_args if self._opik_args_data else None
@@ -88,17 +92,46 @@ class BaseTrackedGenerator(Generic[YieldType]):
             self._start_span_arguments,
             self._opik_distributed_trace_headers,
             preset_trace_id=trace_args.id if trace_args else None,
+            should_create_duplicate_root_span=self._track_options.create_duplicate_root_span,
+            source=self._track_options.source,
         )
         # Same as a tracked function: opik_args only shape a trace created here.
         opik_args.apply_opik_args_to_trace(
             opik_args=self._opik_args_data, trace_data=result.trace_data
         )
 
+        self._is_created = True
+        self._should_process_span_data = result.should_process_span_data
         self._created_trace_data = result.trace_data
-        self._created_span_data = result.span_data
+        self._created_span_data = (
+            result.span_data if result.should_process_span_data else None
+        )
+        if not result.should_process_span_data:
+            from .base_track_decorator import (
+                _show_root_span_not_created_warning_if_needed,
+            )
+
+            _show_root_span_not_created_warning_if_needed(
+                start_span_parameters=self._start_span_arguments,
+                tracing_active=True,
+                should_process_span_data=result.should_process_span_data,
+            )
 
         _register_exit_hook()
         _UNFINISHED_GENERATORS.add(self)
+
+    @contextlib.contextmanager
+    def _generator_context(self) -> Generator[None, None, None]:
+        if self._created_span_data is not None:
+            with context_storage.temporary_context(
+                self._created_span_data, self._created_trace_data
+            ):
+                yield
+            return
+
+        assert self._created_trace_data is not None
+        with context_storage.temporary_context(None, self._created_trace_data):
+            yield
 
     def _mark_span_finished(self) -> bool:
         """Return True only for the first caller, which is the one that ends the span."""
@@ -118,7 +151,7 @@ class BaseTrackedGenerator(Generic[YieldType]):
         Does nothing when the generator was never started (no span exists yet) or has
         already been finished.
         """
-        if self._created_span_data is None:
+        if not self._is_created:
             return
         self._end_span_with_yielded_output()
 
@@ -147,12 +180,13 @@ class BaseTrackedGenerator(Generic[YieldType]):
             flush=self._track_options.flush,
             generators_span_to_end=self._created_span_data,
             generators_trace_to_end=self._created_trace_data,
+            should_process_span_data=self._should_process_span_data,
         )
 
     def _handle_generator_exception_before_raising(
         self, exception: BaseException
     ) -> None:
-        if self._created_span_data is None:
+        if not self._is_created:
             return
         if not self._mark_span_finished():
             return
@@ -192,6 +226,7 @@ class BaseTrackedGenerator(Generic[YieldType]):
             flush=self._track_options.flush,
             generators_span_to_end=self._created_span_data,
             generators_trace_to_end=self._created_trace_data,
+            should_process_span_data=self._should_process_span_data,
         )
 
 
@@ -231,11 +266,8 @@ class SyncTrackedGenerator(BaseTrackedGenerator[YieldType]):
     def _resume(self, step: Callable[[], YieldType]) -> YieldType:
         try:
             self._ensure_span_and_trace_created()
-            assert self._created_span_data is not None
 
-            with context_storage.temporary_context(
-                self._created_span_data, self._created_trace_data
-            ):
+            with self._generator_context():
                 value = step()
                 self._accumulated_values.append(value)
                 return value
@@ -262,14 +294,12 @@ class SyncTrackedGenerator(BaseTrackedGenerator[YieldType]):
             close_generator: Callable[[], object] = self._generator.close
             # An ended span must not be pushed: popping it would also pop the
             # caller's span, which sits beneath it on the context.
-            if self._created_span_data is None or self._span_finished:
+            if not self._is_created or self._span_finished:
                 result = close_generator()
             else:
                 # The generator's `finally` runs here, so it must see its own span
                 # as current, as it does in `__next__`.
-                with context_storage.temporary_context(
-                    self._created_span_data, self._created_trace_data
-                ):
+                with self._generator_context():
                     result = close_generator()
         except BaseException as exception:
             self._handle_generator_exception_before_raising(exception)
@@ -330,13 +360,10 @@ class AsyncTrackedGenerator(BaseTrackedGenerator[YieldType]):
     async def _resume(self, step: Callable[[], Awaitable[YieldType]]) -> YieldType:
         try:
             self._ensure_span_and_trace_created()
-            assert self._created_span_data is not None
             if self._loop is None:
                 self._loop = asyncio.get_running_loop()
 
-            with context_storage.temporary_context(
-                self._created_span_data, self._created_trace_data
-            ):
+            with self._generator_context():
                 value = await step()
                 self._accumulated_values.append(value)
                 return value
@@ -356,12 +383,10 @@ class AsyncTrackedGenerator(BaseTrackedGenerator[YieldType]):
         instead of being replaced by a successful one.
         """
         try:
-            if self._created_span_data is None or self._span_finished:
+            if not self._is_created or self._span_finished:
                 await self._generator.aclose()
             else:
-                with context_storage.temporary_context(
-                    self._created_span_data, self._created_trace_data
-                ):
+                with self._generator_context():
                     await self._generator.aclose()
         except BaseException as exception:
             self._handle_generator_exception_before_raising(exception)
@@ -380,7 +405,7 @@ class AsyncTrackedGenerator(BaseTrackedGenerator[YieldType]):
         # failure there is recorded, before the span is ended. Without a running
         # loop the generator cannot be closed, so only the span is ended.
         try:
-            if self._span_finished or self._created_span_data is None:
+            if self._span_finished or not self._is_created:
                 return
             loop = self._loop
             if loop is not None and loop.is_running():

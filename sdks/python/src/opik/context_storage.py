@@ -356,29 +356,37 @@ def project_context(project_name: str) -> Generator[None, None, None]:
 
 @contextlib.contextmanager
 def temporary_context(
-    span_data: span.SpanData, trace_data: Optional[trace.TraceData]
+    span_data: Optional[span.SpanData], trace_data: Optional[trace.TraceData]
 ) -> Generator[None, None, None]:
     """
     Temporarily adds span and trace data to the context.
     If trace_data is None, it has no effect on the current trace in the context.
+    If span_data is None, no span is added to the context; only the trace and
+    its project name are set.
     """
+    original_trace = get_trace_data()
+    project_token = None
     try:
-        original_trace = get_trace_data()
-
         if trace_data is not None:
             set_trace_data(trace=trace_data)
 
-        project_token = None
-        if span_data.project_name is not None:
-            project_token = _context_storage._raw_set_context_project_name(
-                span_data.project_name
-            )
+        project_name = (
+            span_data.project_name
+            if span_data is not None
+            else trace_data.project_name
+            if trace_data is not None
+            else None
+        )
+        if project_name is not None:
+            project_token = _context_storage._raw_set_context_project_name(project_name)
 
-        add_span_data(span_data)
+        if span_data is not None:
+            add_span_data(span_data)
 
         yield
     finally:
         set_trace_data(original_trace)
         if project_token is not None:
             _context_storage._raw_reset_context_project_name(project_token)
-        pop_span_data()
+        if span_data is not None:
+            pop_span_data()

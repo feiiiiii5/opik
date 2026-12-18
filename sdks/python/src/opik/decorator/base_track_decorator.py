@@ -526,7 +526,7 @@ class BaseTrackDecorator(abc.ABC):
         should_process_span_data: bool,
     ) -> None:
         span_data_to_end: Optional[span.SpanData] = None
-        if generators_span_to_end is None:
+        if generators_span_to_end is None and generators_trace_to_end is None:
             if should_process_span_data:
                 # the span data must be present in the context stack, otherwise something is wrong
                 span_data_to_end, trace_data_to_end = pop_end_candidates()
@@ -559,10 +559,14 @@ class BaseTrackDecorator(abc.ABC):
                     end_arguments = arguments_helpers.EndSpanParameters(
                         output={"output": output}
                     )
-            else:
+            elif capture_output:
                 # just use output as end arguments
                 end_arguments = arguments_helpers.EndSpanParameters(
                     output={"output": output}
+                )
+            else:
+                end_arguments = arguments_helpers.EndSpanParameters(
+                    error_info=error_info
                 )
         else:
             end_arguments = arguments_helpers.EndSpanParameters(error_info=error_info)
